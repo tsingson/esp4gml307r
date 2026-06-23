@@ -1,4 +1,5 @@
 #include "ml307r.h"
+#include <stdio.h>
 #include <string.h>
 #include "driver/uart.h"
 #include "esp_log.h"
@@ -41,31 +42,34 @@ static esp_err_t send_at_cmd(const char *cmd, const char *expected_resp, uint32_
         }
         elapsed += delay_step;
     }
-
     ESP_LOGE(TAG, "Timeout waiting for: %s", expected_resp);
     return ESP_ERR_TIMEOUT;
 }
 
-// 【已修正】通过向串口发送空数据/握手包，强行唤醒处于 Sleep 状态的 ML307R
-void ml307r_wake_up_by_uart(void) {
-    ESP_LOGI(TAG, "Waking up ML307R via UART pin toggle...");
+// 【新增】硬通电控制：拉高通电
+void ml307r_power_on(void) {
+    ESP_LOGI(TAG, "Powering ON ML307R-DL (EN Pin HIGH)...");
+    gpio_set_level(EN_PIN, 1);
+    vTaskDelay(pdMS_TO_TICKS(2000)); // 官方写默认自动开机，给 2 秒启动时间
+}
 
-    // 连续发送两次换行和AT，利用 RXD 引脚的下降沿中断唤醒模组基带
-    uart_write_bytes(UART_NUM, "\r\n\r\n", 4);
-    vTaskDelay(pdMS_TO_TICKS(50));
-
-    // 尝试发送同步 AT 指令直到模组应答 OK
-    for (int i = 0; i < 3; i++) {
-        if (send_at_cmd("AT", "OK", 300, NULL, 0) == ESP_OK) {
-            ESP_LOGI(TAG, "ML307R is awake and responsive.");
-            return;
-        }
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-    ESP_LOGW(TAG, "ML307R wake up retry needed.");
+// 【新增】硬断电控制：拉低彻底断电（关机电流仅9μA，比任何休眠都省电！）
+void ml307r_power_off(void) {
+    ESP_LOGI(TAG, "Powering OFF ML307R-DL (EN Pin LOW)...");
+    gpio_set_level(EN_PIN, 0);
 }
 
 esp_err_t ml307r_init(void) {
+    // 初始化 EN 引脚
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << EN_PIN),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io_conf);
+
     const uart_config_t uart_config = {
         .baud_rate = 115200,
         .data_bits = UART_DATA_8_BITS,
@@ -79,13 +83,12 @@ esp_err_t ml307r_init(void) {
     if (uart_param_config(UART_NUM, &uart_config) != ESP_OK) return ESP_FAIL;
     if (uart_set_pin(UART_NUM, TXD_PIN, RXD_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK) return ESP_FAIL;
 
-    // 初始同步
-    for (int i = 0; i < 5; i++) {
-        if (send_at_cmd("AT", "OK", 500, NULL, 0) == ESP_OK) {
-            send_at_cmd("ATE0", "OK", 500, NULL, 0);
+    ml307r_power_on();
 
-            // 开启自动休眠模式（无串口数据后，模组会自动进入低功耗状态）
-            send_at_cmd("AT+CSCLK=1", "OK", 1000, NULL, 0);
+    // 握手同步
+    for (int i = 0; i < 5; i++) {
+        if (send_at_cmd("AT", "OK", 800, NULL, 0) == ESP_OK) {
+            send_at_cmd("ATE0", "OK", 500, NULL, 0);
             return ESP_OK;
         }
         vTaskDelay(pdMS_TO_TICKS(500));
@@ -94,42 +97,56 @@ esp_err_t ml307r_init(void) {
 }
 
 esp_err_t ml307r_check_network(void) {
-    if (send_at_cmd("AT+CPIN?", "+CPIN: READY", 1000, NULL, 0) != ESP_OK) return ESP_FAIL;
-    if (send_at_cmd("AT+CGREG?", "+CGREG: 0,1", 1000, NULL, 0) != ESP_OK &&
-        send_at_cmd("AT+CGREG?", "+CGREG: 0,5", 1000, NULL, 0) != ESP_OK) {
+    // 【修正】根据手册，改为专用的 AT+CEREG? 指令，检查 0,1 或 0,5
+    if (send_at_cmd("AT+CEREG?", "+CEREG: 0,1", 1000, NULL, 0) != ESP_OK &&
+        send_at_cmd("AT+CEREG?", "+CEREG: 0,5", 1000, NULL, 0) != ESP_OK) {
         return ESP_FAIL;
     }
     return ESP_OK;
 }
 
-esp_err_t ml307r_http_get(const char *url) {
-    char cmd[512];
+// 【重构】使用官方指定的 TCP 指令集模拟 HTTP GET，规避固件不匹配风险
+esp_err_t ml307r_http_get_via_tcp(const char *host, int port, const char *path) {
+    char cmd[256];
+    char http_req[512];
     char *resp_buf = malloc(RX_BUF_SIZE);
     if (!resp_buf) return ESP_ERR_NO_MEM;
 
     esp_err_t ret = ESP_FAIL;
 
-    send_at_cmd("AT+HTTPTERM", "OK", 500, NULL, 0);
-    if (send_at_cmd("AT+HTTPINIT", "OK", 1000, NULL, 0) != ESP_OK) goto cleanup;
+    // 1. 关闭之前可能残存的 Socket 0
+    send_at_cmd("AT+MIPCLOSE=0", "OK", 500, NULL, 0);
 
-    snprintf(cmd, sizeof(cmd), "AT+HTTPPARA=\"URL\",\"%s\"", url);
-    if (send_at_cmd(cmd, "OK", 1000, NULL, 0) != ESP_OK) goto cleanup;
+    // 2. 建立 TCP 连接 (使用手册推荐的命令格式：AT+MIPOPEN=id,"TCP","ip/host",port)
+    snprintf(cmd, sizeof(cmd), "AT+MIPOPEN=0,\"TCP\",\"%s\",%d", host, port);
+    ESP_LOGI(TAG, "Connecting to server...");
+    if (send_at_cmd(cmd, "OK", 10000, NULL, 0) != ESP_OK) goto cleanup;
 
-    ESP_LOGI(TAG, "Executing HTTP GET...");
-    if (send_at_cmd("AT+HTTPACTION=0", "+HTTPACTION: 0,200", 15000, resp_buf, RX_BUF_SIZE) != ESP_OK) {
-        ESP_LOGE(TAG, "HTTP GET Action failed");
-        goto cleanup;
+    // 3. 构造标准的 HTTP 报文
+    snprintf(http_req, sizeof(http_req),
+             "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: ESP32\r\nConnection: close\r\n\r\n",
+             path, host);
+
+    // 4. 发送数据准备指令 (AT+MIPSEND=id,长度)
+    int req_len = strlen(http_req);
+    snprintf(cmd, sizeof(cmd), "AT+MIPSEND=0,%d", req_len);
+
+    // 模组收到该指令后会返回发送提示符 "> "
+    if (send_at_cmd(cmd, ">", 2000, NULL, 0) == ESP_OK) {
+        // 5. 写入真实的 HTTP 请求内容
+        ESP_LOGI(TAG, "Sending HTTP request headers...");
+        // 官方指令接收到数据包后，会主动上报网络接收提示
+        if (send_at_cmd(http_req, "MIPURC:", 8000, resp_buf, RX_BUF_SIZE) == ESP_OK) {
+            ESP_LOGI(TAG, "--- HTTP RESPONSE PAYLOAD START ---");
+            // 直接将网络回包透传输出到串口
+            printf("%s\n", resp_buf);
+            ESP_LOGI(TAG, "--- HTTP RESPONSE PAYLOAD END ---");
+            ret = ESP_OK;
+        }
     }
-
-    ESP_LOGI(TAG, "--- HTTP PAYLOAD START ---");
-    if (send_at_cmd("AT+HTTPREAD", "OK", 5000, resp_buf, RX_BUF_SIZE) == ESP_OK) {
-        printf("%s\n", resp_buf);
-        ret = ESP_OK;
-    }
-    ESP_LOGI(TAG, "--- HTTP PAYLOAD END ---");
 
 cleanup:
-    send_at_cmd("AT+HTTPTERM", "OK", 1000, NULL, 0);
+    send_at_cmd("AT+MIPCLOSE=0", "OK", 1000, NULL, 0);
     free(resp_buf);
     return ret;
 }
