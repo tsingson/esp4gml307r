@@ -16,6 +16,7 @@ void app_main(void)
     ESP_LOGE(TAG, "ML307 hardware init failed");
   }
 
+  // httpbin.org 公网IP，规避DNS异常
   const char *host = "44.205.101.90";
   int port = 80;
   const char *path = "/get?device=esp32_ml307r_dl";
@@ -40,9 +41,10 @@ void app_main(void)
       ESP_LOGI(TAG, "Network registered success, start HTTP GET");
       ml307r_http_get_via_tcp(host, port, path);
     } else {
-      ESP_LOGE(TAG, "Network register timeout");
+      ESP_LOGE(TAG, "Network register timeout, check SIM card or antenna");
     }
 
+    // 补齐固定10秒工作窗口
     uint32_t elapsed_ms = pdTICKS_TO_MS(xTaskGetTickCount() - start_tick);
     int32_t remain = WORK_WINDOW_MS - elapsed_ms;
     if (remain > 0) {

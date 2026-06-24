@@ -11,7 +11,7 @@ static const char *TAG = "ML307R";
 static uint8_t g_rx_temp_buf[RX_BUF_SIZE];
 
 /**
- * @brief 通用AT指令发送等待应答，带边界保护
+ * @brief 通用AT发送函数：5参数严格匹配声明，带空指针、缓冲区越界防护
  */
 static esp_err_t send_at_cmd(const char *cmd, const char *expected_resp, uint32_t timeout_ms, char *out_buf, size_t out_len)
 {
@@ -47,16 +47,14 @@ static esp_err_t send_at_cmd(const char *cmd, const char *expected_resp, uint32_
             total_len += len;
             g_rx_temp_buf[total_len] = '\0';
 
-            // 匹配期望返回
             if (strstr((char *)g_rx_temp_buf, expected_resp) != NULL) {
                 if (out_buf != NULL && out_len > 0) {
-                    size_t copy_len = (total_len < (int)(out_len - 1)) ? (size_t)total_len : (out_len - 1);
+                    size_t copy_len = ((size_t)total_len < (out_len - 1)) ? (size_t)total_len : (out_len - 1);
                     strncpy(out_buf, (char *)g_rx_temp_buf, copy_len);
                     out_buf[copy_len] = '\0';
                 }
                 return ESP_OK;
             }
-            // 捕获错误
             if (strstr((char *)g_rx_temp_buf, "ERROR") != NULL) {
                 ESP_LOGE(TAG, "AT CMD ERROR: %s", cmd);
                 return ESP_FAIL;
@@ -70,7 +68,7 @@ static esp_err_t send_at_cmd(const char *cmd, const char *expected_resp, uint32_
 }
 
 /**
- * @brief 模组软复位
+ * @brief 模组软复位容错
  */
 static esp_err_t ml307r_module_reset(void)
 {
@@ -95,6 +93,7 @@ void ml307r_power_off(void)
 
 esp_err_t ml307r_init(void)
 {
+    // 初始化电源引脚
     gpio_config_t io_conf = {
         .pin_bit_mask = (1ULL << EN_PIN),
         .mode = GPIO_MODE_OUTPUT,
@@ -106,6 +105,7 @@ esp_err_t ml307r_init(void)
     gpio_set_level(EN_PIN, 0);
     vTaskDelay(pdMS_TO_TICKS(500));
 
+    // UART参数配置
     const uart_config_t uart_config = {
         .baud_rate = ML307_UART_BAUD,
         .data_bits = UART_DATA_8_BITS,
@@ -121,6 +121,7 @@ esp_err_t ml307r_init(void)
 
     ml307r_power_on();
 
+    // AT握手重试
     esp_err_t ret = ESP_FAIL;
     for (int i = 0; i < MAX_AT_RETRY_COUNT; i++) {
         ret = send_at_cmd("AT", "OK", AT_DEFAULT_TIMEOUT_MS, NULL, 0);
@@ -128,6 +129,7 @@ esp_err_t ml307r_init(void)
         vTaskDelay(pdMS_TO_TICKS(500));
     }
 
+    // 握手失败执行模组软复位重试一次
     if (ret != ESP_OK) {
         ml307r_module_reset();
         ret = send_at_cmd("AT", "OK", AT_DEFAULT_TIMEOUT_MS * 2, NULL, 0);
@@ -139,26 +141,29 @@ esp_err_t ml307r_init(void)
 
     send_at_cmd("ATE0", "OK", AT_DEFAULT_TIMEOUT_MS, NULL, 0);
 
+    // PDP上下文+APN激活（核心业务逻辑）
     char apn_cmd[128];
     snprintf(apn_cmd, sizeof(apn_cmd), "AT+CGDCONT=1,\"IP\",\"%s\"", APN_STR);
     send_at_cmd(apn_cmd, "OK", 2000, NULL, 0);
-    // 修复点：补充第二个参数"OK"
     send_at_cmd("AT+CGACT=1,1", "OK", 3000, NULL, 0);
 
     ESP_LOGI(TAG, "ML307R init success, APN:%s", APN_STR);
     return ESP_OK;
 }
 
+/**
+ * @brief 检测网络注册：本地/漫游两种成功状态
+ */
 esp_err_t ml307r_check_network(void)
 {
     esp_err_t ret1 = send_at_cmd("AT+CEREG?", "+CEREG: 0,1", 1000, NULL, 0);
     esp_err_t ret2 = send_at_cmd("AT+CEREG?", "+CEREG: 0,5", 1000, NULL, 0);
-    if (ret1 == ESP_OK || ret2 == ESP_OK) {
-        return ESP_OK;
-    }
-    return ESP_FAIL;
+    return (ret1 == ESP_OK || ret2 == ESP_OK) ? ESP_OK : ESP_FAIL;
 }
 
+/**
+ * @brief TCP方式发起HTTP GET请求，串口打印完整Payload
+ */
 esp_err_t ml307r_http_get_via_tcp(const char *host, int port, const char *path)
 {
     if (host == NULL || path == NULL) {
@@ -174,20 +179,18 @@ esp_err_t ml307r_http_get_via_tcp(const char *host, int port, const char *path)
     }
 
     esp_err_t ret = ESP_FAIL;
-
-    // 关闭残留Socket
     send_at_cmd("AT+MIPCLOSE=0", "OK", 500, NULL, 0);
 
-    // TCP连接
+    // 建立TCP连接
     snprintf(cmd, sizeof(cmd), "AT+MIPOPEN=0,\"TCP\",\"%s\",%d", host, port);
     if (send_at_cmd(cmd, "OK", 10000, NULL, 0) != ESP_OK) {
         goto cleanup;
     }
 
-    // 拼接HTTP请求
+    // 标准HTTP1.1 GET报文
     snprintf(http_req, sizeof(http_req),
-             "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent:ESP32_ML307R\r\nConnection:close\r\n\r\n",
-             path, host);
+        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent:ESP32_ML307R\r\nConnection:close\r\n\r\n",
+        path, host);
 
     int req_len = strlen(http_req);
     snprintf(cmd, sizeof(cmd), "AT+MIPSEND=0,%d", req_len);
