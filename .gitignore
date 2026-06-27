@@ -5,6 +5,7 @@ version.txt
 *.so
 *.dylib
 cmd/bin/
+
 .idea/*
 */.idea/*
 */packages
@@ -12,6 +13,10 @@ packages/
 packages/*
 .pio/
 .pio/*
+.vscode/
+.vscode/*
+.ai/
+.ai/*
 */.pio/*
 */.idea
 .idea/
