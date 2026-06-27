@@ -147,35 +147,35 @@ static bool ml307_module_power_on(void)
 //=====================================================================
 // 网络初始化：开启硬件流控 + APN + 等待LTE注册
 //=====================================================================
-static bool ml307_network_init(void)
-{
-    char resp[AT_RESP_BUF_LEN];
-
-    // 【核心】开启模组硬件RTS/CTS流控，和ESP32串口一一对应
-    at_send_command("AT&K3", resp, 500);
-
-    // 全功能模式
-    at_send_command("AT+CFUN=1", resp, 800);
-
-    // 移动普通卡CMNET；物联网卡请改为CMIOT
-    at_send_command("AT+CGDCONT=1,\"IP\",\"CMNET\"", resp, 800);
-    at_send_command("AT+CGACT=1,1", resp, 1200);
-
-    // 循环等待网络注册成功
-    for (int i = 0; i < 20; i++)
-    {
-        at_send_command("AT+CEREG?", resp, 500);
-        if (strstr(resp, ",1") || strstr(resp, ",5"))
-        {
-            printf("SUCCESS: LTE Network Registered\r\n");
-            return true;
-        }
-        vTaskDelay(pdMS_TO_TICKS(1000));
-    }
-
-    printf("ERROR: LTE Register Timeout\r\n");
-    return false;
-}
+// static bool ml307_network_init(void)
+// {
+//     char resp[AT_RESP_BUF_LEN];
+//
+//     // 【核心】开启模组硬件RTS/CTS流控，和ESP32串口一一对应
+//     at_send_command("AT&K3", resp, 500);
+//
+//     // 全功能模式
+//     at_send_command("AT+CFUN=1", resp, 800);
+//
+//     // 移动普通卡CMNET；物联网卡请改为CMIOT
+//     at_send_command("AT+CGDCONT=1,\"IP\",\"CMNET\"", resp, 800);
+//     at_send_command("AT+CGACT=1,1", resp, 1200);
+//
+//     // 循环等待网络注册成功
+//     for (int i = 0; i < 20; i++)
+//     {
+//         at_send_command("AT+CEREG?", resp, 500);
+//         if (strstr(resp, ",1") || strstr(resp, ",5"))
+//         {
+//             printf("SUCCESS: LTE Network Registered\r\n");
+//             return true;
+//         }
+//         vTaskDelay(pdMS_TO_TICKS(1000));
+//     }
+//
+//     printf("ERROR: LTE Register Timeout\r\n");
+//     return false;
+// }
 
 //=====================================================================
 // TCP建立连接，发送HTTP GET请求到 httpbin.org:80
